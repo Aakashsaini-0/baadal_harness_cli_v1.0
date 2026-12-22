@@ -12,7 +12,7 @@ specialist agents.
 ## Install
 
 ```bash
-git clone <this-repo> baadal-harness-cli
+git clone https://github.com/Aakashsaini-0/baadal_harness_cli_v1.0.git >> baadal-harness-cli
 cd baadal-harness-cli
 # put it on PATH:
 ln -s "$PWD/bin/baadal" ~/.local/bin/baadal
