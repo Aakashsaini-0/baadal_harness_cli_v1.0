@@ -58,6 +58,10 @@ try:
     import mcp_client
 except Exception:
     mcp_client = None
+try:
+    import dsh_sidecar as dsh_mod        # DeepSeek Harness (dsh) Node sidecar
+except Exception:
+    dsh_mod = None
 
 APP_VER = "baadal_harness_cli_v1.0"
 CLI_HOME = os.path.expanduser("~/.baadal")
@@ -409,14 +413,80 @@ def cmd_ask(args):
     return 0
 
 
+def cmd_dsh(args):
+    """DeepSeek Harness (dsh) — run ONE headless task via the Node sidecar."""
+    cfg = load_cfg()
+    provider = args.provider or cfg["provider"]
+    model = resolve_model(provider, args.model or cfg["model"])
+    task = " ".join(args.task).strip()
+    if not task:
+        err('dsh needs a task: baadal dsh "write a recon script for example.com"')
+        return 2
+    return _dsh_run(provider, model, task)
+
+
+def _dsh_run(provider, model, task):
+    if dsh_mod is None:
+        err("dsh_sidecar unavailable")
+        return 1
+    if not dsh_mod.available():
+        err("dsh not available — " + dsh_mod.install_hint())
+        return 1
+    pcfg = llm.PROVIDERS.get(provider, {})
+    cwd = os.path.expanduser("~/BaadalWorkspace")
+    cwd = cwd if os.path.isdir(cwd) else os.path.expanduser("~")
+    info(f"🜂 dsh (DeepSeek Harness) headless · {provider}:{model} · cwd {cwd}")
+    try:
+        okk, text, e = dsh_mod.run_task(
+            task, cwd=cwd, home=dsh_mod.default_home(),
+            on_stderr=lambda ln: info("dsh: " + ln[:160]),
+            provider=provider, base_url=pcfg.get("base_url"),
+            api_key=pcfg.get("api_key"), model=model)
+    except KeyboardInterrupt:
+        warn("dsh interrupted")
+        return 130
+    if okk:
+        print(f"\n{GRN}dsh>{RST} {text or '(no text)'}")
+        return 0
+    err(f"dsh: {e or 'failed'}")
+    if text:
+        info(text[:2000])
+    return 1
+
+
+def _shim(**kw):
+    """Build an args-like object for calling cmd_* from inside chat."""
+    import types
+    base = {"provider": None, "model": None, "confirm": False, "max_steps": 0,
+            "task": [], "instruction": "", "best_of": 0, "target": None, "sub": None,
+            "arg": None, "names": None}
+    base.update(kw)
+    return types.SimpleNamespace(**base)
+
+
+_CHAT_HELP = """shortcuts:
+  /dsh <task>        DeepSeek Harness (dsh) — one headless sidecar task
+  /hermes <task>     Hermes orchestrator squad (alias /mission)
+  /pentest <target>  autonomous pentest on a target
+  /agents            list specialists      /tools [install ..]  toolkit
+  /findings          filed findings        /learn [stats]       learnings
+  /models            model list            /provider <p> · /model <m>
+  /new               reset chat            /help  this list      /exit"""
+
+
 def cmd_chat(args):
     cfg = load_cfg()
     provider = args.provider or cfg["provider"]
     model = resolve_model(provider, args.model or cfg["model"])
     head(f"Baadal chat · {provider}:{model}")
-    info("/exit quit · /model <m> · /provider <p> · /new reset · /findings · /tools")
+    info("companion chat + harness shortcuts — type /help · Hermes squad: /hermes · dsh: /dsh")
     messages = [{"role": "system", "content": SYSTEM_CHAT}]
     _preload_learnings(messages)
+
+    def arg1(s):                       # text after the first token
+        parts = s.split(None, 1)
+        return parts[1].strip() if len(parts) > 1 else ""
+
     while True:
         try:
             line = input(f"{CYAN}you>{RST} ").strip()
@@ -426,28 +496,93 @@ def cmd_chat(args):
         if not line:
             continue
         low = line.lower()
+
+        # ---- shortcuts ----
         if low in ("/exit", "/quit", "exit", "quit"):
             break
+        if low in ("/help", "/?", "/h"):
+            say(_CHAT_HELP)
+            continue
         if low == "/new":
             messages = [{"role": "system", "content": SYSTEM_CHAT}]
             _preload_learnings(messages)
             ok("new chat")
             continue
-        if low.startswith("/provider "):
-            provider = line.split(None, 1)[1].strip()
-            model = resolve_model(provider, "")
-            ok(f"provider -> {provider}:{model}")
+        if low.startswith("/provider"):
+            p = arg1(line)
+            if p in llm.PROVIDERS:
+                provider, model = p, resolve_model(p, "")
+                ok(f"provider -> {provider}:{model}")
+            else:
+                warn("providers: " + ", ".join(llm.PROVIDERS))
             continue
-        if low.startswith("/model "):
-            model = line.split(None, 1)[1].strip()
-            ok(f"model -> {model}")
+        if low.startswith("/model"):
+            m = arg1(line)
+            if m:
+                model = m
+                ok(f"model -> {model}")
+            else:
+                cmd_models(_shim(provider=provider))
+            continue
+        if low == "/models":
+            cmd_models(_shim(provider=provider))
+            continue
+        if low == "/agents":
+            cmd_agents(_shim())
+            continue
+        if low.startswith("/tools"):
+            rest = arg1(line).split()
+            if rest and rest[0] == "install":
+                cmd_tools(_shim(sub="install", names=rest[1:] or ["all"]))
+            else:
+                _print_toolkit()
             continue
         if low == "/findings":
             _print_findings(findings.list_findings())
             continue
-        if low == "/tools":
-            _print_toolkit()
+        if low.startswith("/learn"):
+            cmd_learn(_shim(sub=(arg1(line) or "stats")))
             continue
+        if low.startswith("/dsh"):
+            t = arg1(line)
+            if not t:
+                warn('usage: /dsh <task>')
+            else:
+                _dsh_run(provider, model, t)
+            continue
+        if low.startswith(("/hermes", "/mission")):
+            t = arg1(line)
+            if not t:
+                warn("usage: /hermes <task or target>")
+            else:
+                cmd_mission(_shim(provider=provider, model=model, task=t.split(),
+                                  max_steps=args.max_steps))
+            continue
+        if low.startswith("/pentest"):
+            t = arg1(line)
+            if not t:
+                warn("usage: /pentest <target>")
+            else:
+                cmd_pentest(_shim(provider=provider, model=model, target=t.split()[0],
+                                  task=t.split(), max_steps=args.max_steps))
+            continue
+        if low.startswith("/"):
+            warn("unknown shortcut — /help for the list")
+            continue
+
+        # ---- smart routing (like the GUI): clear task+target -> offer Hermes squad ----
+        is_task, tgt = orchestrator.is_task_message(line)
+        if is_task and tgt:
+            try:
+                ans = input(f"{DIM}ye task lagta hai ({tgt}). Hermes squad chalaun? "
+                            f"[y/N, Enter=normal chat]{RST} ").strip().lower()
+            except EOFError:
+                ans = ""
+            if ans == "y":
+                cmd_mission(_shim(provider=provider, model=model, task=line.split(),
+                                  max_steps=args.max_steps))
+                continue
+
         messages.append({"role": "user", "content": line})
         try:
             agent_loop(provider, model, messages, CHAT_TOOLS,
@@ -930,6 +1065,10 @@ def build_parser():
     p.add_argument("--best-of", type=int, default=0)
     p.set_defaults(fn=cmd_mission)
 
+    p = S("dsh", "DeepSeek Harness (dsh) — one headless sidecar task")
+    p.add_argument("task", nargs="*")
+    p.set_defaults(fn=cmd_dsh)
+
     p = S("agents", "list named specialists")
     p.set_defaults(fn=cmd_agents)
 
@@ -985,7 +1124,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = build_parser()
     # default subcommand = ask (so `baadal "do X"` works like the old CLI)
-    known = {"ask", "chat", "pentest", "mission", "agents", "findings", "tools",
+    known = {"ask", "chat", "pentest", "mission", "dsh", "agents", "findings", "tools",
              "discover", "learn", "skills", "models", "providers", "mcp", "config",
              "doctor", "version"}
     if not argv:
