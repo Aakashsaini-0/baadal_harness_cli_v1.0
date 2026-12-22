@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""Baadal Harness CLI launcher — runs baadal_cli.py from the repo root."""
+import os, sys, runpy
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.argv[0] = "baadal"
+runpy.run_path(os.path.join(ROOT, "baadal_cli.py"), run_name="__main__")
